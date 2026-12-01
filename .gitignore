@@ -8,3 +8,4 @@ build/
 release/
 build.log
 .upgrade/
+out/
