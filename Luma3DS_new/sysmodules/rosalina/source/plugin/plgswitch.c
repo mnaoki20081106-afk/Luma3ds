@@ -557,6 +557,31 @@ static Result   ReadThreads(Handle process, Handle debug, const PluginRange *r)
     return 0;
 }
 
+// 入れ替えの前に見つかった、前のプラグインを指したまま残るもの
+typedef struct
+{
+    bool    hard;           // ゲームのスレッドがプラグインのコードを実行中（入れ替えると必ず落ちる）
+    u32     hardThread, hardPc, hardLr;
+    u32     stack;          // ゲームのスレッドのスタックにある、プラグインのコードへの戻り先
+    u32     data;           // ゲームの .data / .bss にある、プラグインのコードを指す値（関数ポインター、登録したコールバックなど）
+    u32     heap;           // ゲームのヒープにある、プラグインのコードを指す値（参考。偶然の一致が多い）
+    u32     cro;            // 後から読み込まれたコード（CRO）にある、プラグインのコードを指す値（フック）
+    u32     firstAddr;      // 最初に見つけた場所と値（画面に出す）
+    u32     firstValue;
+    const char *firstKind;
+}   ScanReport;
+
+static void     Note(ScanReport *rep, u32 *counter, const char *kind, u32 addr, u32 value)
+{
+    if (*counter == 0 && rep->firstKind == NULL)
+    {
+        rep->firstKind = kind;
+        rep->firstAddr = addr;
+        rep->firstValue = value;
+    }
+    ++*counter;
+}
+
 // プラグインの .text を指し、ARM なら 4 バイト境界、Thumb なら奇数のもの（関数ポインターになりうる値）
 static bool     IsCodePointer(const PluginRange *r, u32 v)
 {
