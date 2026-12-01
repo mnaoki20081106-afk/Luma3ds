@@ -22,6 +22,15 @@ static const char *g_defaultPath = "/luma/plugins/default.3gx";
 // pluginLoader.s
 void        gamePatchFunc(void);
 
+// 3gx ヘッダーの memoryRegionSize ごとのプラグイン用メモリの大きさ
+static const u32 g_memRegionSizes[] =
+{
+    5 * 1024 * 1024, // 5 MiB
+    2 * 1024 * 1024, // 2 MiB
+    10 * 1024 * 1024,  // 10 MiB
+    5 * 1024 * 1024, // 5 MiB (Reserved)
+};
+
 static Result   OpenFile(IFile *file, const char *path);
 
 
@@ -787,6 +796,94 @@ static Result   CheckPluginCompatibility(_3gx_Header *header, u32 processTitle)
 
     return -1;
 }
+// 3gx をプラグイン用メモリに読み込む（起動時と、ゲーム中の切り替えで共通）。
+// plugin はヘッダーを読んだあとの状態で渡す。失敗したときは ctx->error.message に理由を入れる
+static Result   LoadPluginImage(IFile *plugin, u64 fileSize, const _3gx_Header *fileHeader, u64 tid)
+{
+    Result              res = 0;
+    _3gx_Header         *header = NULL;
+    _3gx_Executable     *exeHdr = NULL;
+    PluginLoaderContext *ctx = &PluginLoaderCtx;
+    PluginHeader        *pluginHeader = &ctx->header;
+
+    // Flags
+    if (!res) {
+        ctx->eventsSelfManaged = fileHeader->infos.eventsSelfManaged;
+        ctx->isMemPrivate = fileHeader->infos.usePrivateMemory;
+        if (ctx->pluginMemoryStrategy == PLG_STRATEGY_SWAP && fileHeader->infos.swapNotNeeded)
+            ctx->pluginMemoryStrategy = PLG_STRATEGY_NONE;
+    }
+
+    // Set memory region size according to header
+    // ゲーム中の切り替えでは、確保済みのメモリをそのまま使う（大きさは変えられない）
+    if (!res && ctx->memblock.isReady)
+    {
+        if (g_memRegionSizes[fileHeader->infos.memoryRegionSize] != g_memBlockSize)
+        {
+            ctx->error.message = "The plugin needs a different memory size.";
+            res = -1;
+        }
+    }
+    else if (!res && R_FAILED((res = MemoryBlock__SetSize(g_memRegionSizes[fileHeader->infos.memoryRegionSize])))) {
+        ctx->error.message = "Couldn't set memblock size.";
+    }
+    
+    // Ensure memory block is mounted
+    if (!res && R_FAILED((res = MemoryBlock__IsReady())))
+        ctx->error.message = "Failed to allocate memory.";
+
+    // Plugins will not exceed 5MB so this is fine
+    if (!res) {
+        header = (_3gx_Header *)(ctx->memblock.memblock + g_memBlockSize - (u32)fileSize);
+        memcpy(header, fileHeader, sizeof(_3gx_Header));
+    }
+
+    // Parse rest of header
+    if (!res && R_FAILED((res = Read_3gx_ParseHeader(plugin, header))))
+        ctx->error.message = "Couldn't read file";
+
+    // Read embedded save/load functions
+    if (!res && R_FAILED((res = Read_3gx_EmbeddedPayloads(plugin, header))))
+        ctx->error.message = "Invalid save/load payloads.";
+    
+    // Save exe checksum
+    if (!res)
+        ctx->exeLoadChecksum = header->infos.exeLoadChecksum;
+    
+    // Check titles compatibility
+    if (!res) res = CheckPluginCompatibility(header, (u32)tid);
+
+    // Read code
+    if (!res && R_FAILED(res = Read_3gx_LoadSegments(plugin, header, ctx->memblock.memblock + sizeof(PluginHeader)))) {
+        if (res == MAKERESULT(RL_PERMANENT, RS_INVALIDARG, RM_LDR, RD_NO_DATA)) ctx->error.message = "This plugin requires a loading function.";
+        else if (res == MAKERESULT(RL_PERMANENT, RS_INVALIDARG, RM_LDR, RD_INVALID_ADDRESS)) ctx->error.message = "This plugin file is corrupted.";
+        else ctx->error.message = "Couldn't read plugin's code";
+    }
+
+    if (R_FAILED(res))
+        return res;
+
+    pluginHeader->version = header->version;
+    pluginHeader->waitForReplyTimeout = 10000000000ULL;
+    // Code size must be page aligned
+    exeHdr = &header->executable;
+    pluginHeader->exeSize = (sizeof(PluginHeader) + exeHdr->codeSize + exeHdr->rodataSize + exeHdr->dataSize + exeHdr->bssSize + 0x1000) & ~0xFFF;
+    pluginHeader->heapVA = 0x06000000;
+    pluginHeader->heapSize = g_memBlockSize - pluginHeader->exeSize;
+    pluginHeader->plgldrEvent = ctx->plgEventPA;
+    pluginHeader->plgldrReply = ctx->plgReplyPA;
+
+    // Clear old event data
+    PLG__NotifyEvent(PLG_OK, false);
+
+    // Copy header to memblock
+    memcpy(ctx->memblock.memblock, pluginHeader, sizeof(PluginHeader));
+    // Clear heap
+    memset(ctx->memblock.memblock + pluginHeader->exeSize, 0, pluginHeader->heapSize);
+
+    return 0;
+}
+
 bool     TryToLoadPlugin(Handle process, bool isHomebrew)
 {
     u64             tid;
@@ -794,17 +891,8 @@ bool     TryToLoadPlugin(Handle process, bool isHomebrew)
     IFile           plugin;
     Result          res;
     _3gx_Header     fileHeader;
-    _3gx_Header     *header = NULL;
-    _3gx_Executable *exeHdr = NULL;
     PluginLoaderContext *ctx = &PluginLoaderCtx;
     PluginHeader        *pluginHeader = &ctx->header;
-    const u32           memRegionSizes[] = 
-    {
-        5 * 1024 * 1024, // 5 MiB
-        2 * 1024 * 1024, // 2 MiB
-        10 * 1024 * 1024,  // 10 MiB
-        5 * 1024 * 1024, // 5 MiB (Reserved)
-    };
 
     // Get title id
     svcGetProcessInfo((s64 *)&tid, process, 0x10001);
@@ -869,74 +957,14 @@ bool     TryToLoadPlugin(Handle process, bool isHomebrew)
         return false;
     }
 
-    // Flags
-    if (!res) {
-        ctx->eventsSelfManaged = fileHeader.infos.eventsSelfManaged;
-        ctx->isMemPrivate = fileHeader.infos.usePrivateMemory;
-        if (ctx->pluginMemoryStrategy == PLG_STRATEGY_SWAP && fileHeader.infos.swapNotNeeded)
-            ctx->pluginMemoryStrategy = PLG_STRATEGY_NONE;
-    }
-
-    // Set memory region size according to header
-    if (!res && R_FAILED((res = MemoryBlock__SetSize(memRegionSizes[fileHeader.infos.memoryRegionSize])))) {
-        ctx->error.message = "Couldn't set memblock size.";
-    }
-    
-    // Ensure memory block is mounted
-    if (!res && R_FAILED((res = MemoryBlock__IsReady())))
-        ctx->error.message = "Failed to allocate memory.";
-
-    // Plugins will not exceed 5MB so this is fine
-    if (!res) {
-        header = (_3gx_Header *)(ctx->memblock.memblock + g_memBlockSize - (u32)fileSize);
-        memcpy(header, &fileHeader, sizeof(_3gx_Header));
-    }
-
-    // Parse rest of header
-    if (!res && R_FAILED((res = Read_3gx_ParseHeader(&plugin, header))))
-        ctx->error.message = "Couldn't read file";
-
-    // Read embedded save/load functions
-    if (!res && R_FAILED((res = Read_3gx_EmbeddedPayloads(&plugin, header))))
-        ctx->error.message = "Invalid save/load payloads.";
-    
-    // Save exe checksum
     if (!res)
-        ctx->exeLoadChecksum = header->infos.exeLoadChecksum;
-    
-    // Check titles compatibility
-    if (!res) res = CheckPluginCompatibility(header, (u32)tid);
-
-    // Read code
-    if (!res && R_FAILED(res = Read_3gx_LoadSegments(&plugin, header, ctx->memblock.memblock + sizeof(PluginHeader)))) {
-        if (res == MAKERESULT(RL_PERMANENT, RS_INVALIDARG, RM_LDR, RD_NO_DATA)) ctx->error.message = "This plugin requires a loading function.";
-        else if (res == MAKERESULT(RL_PERMANENT, RS_INVALIDARG, RM_LDR, RD_INVALID_ADDRESS)) ctx->error.message = "This plugin file is corrupted.";
-        else ctx->error.message = "Couldn't read plugin's code";
-    }
+        res = LoadPluginImage(&plugin, fileSize, &fileHeader, tid);
 
     if (R_FAILED(res))
     {
         ctx->error.code = res;
         goto exitFail;
     }
-
-    pluginHeader->version = header->version;
-    pluginHeader->waitForReplyTimeout = 10000000000ULL;
-    // Code size must be page aligned
-    exeHdr = &header->executable;
-    pluginHeader->exeSize = (sizeof(PluginHeader) + exeHdr->codeSize + exeHdr->rodataSize + exeHdr->dataSize + exeHdr->bssSize + 0x1000) & ~0xFFF;
-    pluginHeader->heapVA = 0x06000000;
-    pluginHeader->heapSize = g_memBlockSize - pluginHeader->exeSize;
-    pluginHeader->plgldrEvent = ctx->plgEventPA;
-    pluginHeader->plgldrReply = ctx->plgReplyPA;
-
-    // Clear old event data
-    PLG__NotifyEvent(PLG_OK, false);
-
-    // Copy header to memblock
-    memcpy(ctx->memblock.memblock, pluginHeader, sizeof(PluginHeader));
-    // Clear heap
-    memset(ctx->memblock.memblock + pluginHeader->exeSize, 0, pluginHeader->heapSize);
 
     // Enforce RWX mmu mapping
     svcControlProcess(process, PROCESSOP_SET_MMU_TO_RWX, 0, 0);
@@ -948,6 +976,9 @@ bool     TryToLoadPlugin(Handle process, bool isHomebrew)
     // Install hook
     {
         u32  procStart = 0x00100000;
+
+        // ゲーム中の切り替えで戻すため、フックを入れる前のゲームのコードを残しておく
+        PluginSwitch__SaveTextSnapshot(process, tid);
         u32 *game = (u32 *)procStart;
 
         extern u32  g_savedGameInstr[2];
@@ -979,4 +1010,130 @@ exitFail:
     MemoryBlock__Free();
 
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// ゲーム中の 3gx の切り替え（plgswitch.c）から使うもの
+// ---------------------------------------------------------------------------
+
+static char         g_switchPath[300];
+
+const char *    PluginSwitch__GetSelectedPath(void)
+{
+    return g_switchPath;
+}
+
+// 3gx のヘッダーにある対応タイトルの一覧に tid が入っているか（一覧が空ならどのタイトルでもよい）
+static bool     IsTitleTargeted(IFile *plugin, const _3gx_Header *header, u32 lowTid)
+{
+    u32     count = header->targets.count;
+    u32     buf[16];
+    u64     total;
+
+    if (count == 0)
+        return true;
+
+    plugin->pos = (u32)header->targets.titles;
+    while (count > 0)
+    {
+        u32 n = count > 16 ? 16 : count;
+
+        if (R_FAILED(IFile_Read(plugin, &total, buf, n * sizeof(u32))) || total != n * sizeof(u32))
+            return false;
+        for (u32 i = 0; i < n; ++i)
+            if (buf[i] == lowTid)
+                return true;
+        count -= n;
+    }
+    return false;
+}
+
+// 次の 3gx をセレクターで選び、今のプラグインを止める前にできる確認をすべて済ませる。
+// Rosalina メニューを閉じたあとに呼ぶ（セレクターと警告の画面は自分で開く）。
+// 戻り値: 1 = 選んだ（g_switchPath に入る）、0 = 選ばなかった、-1 = 使えない（*err に理由）
+s32     PluginSwitch__SelectPlugin(u64 tid, const char **err)
+{
+    char            chosen[256];
+    IFile           plugin;
+    _3gx_Header     fileHeader;
+    u64             fileSize = 0;
+    Result          res;
+    s32             ret = -1;
+
+    *err = NULL;
+
+    if (R_FAILED(EnumeratePluginFiles(tid)) || g_pluginEntryOkCount == 0)
+    {
+        *err = "No usable 3gx in /luma/plugins/<title id>/";
+        return -1;
+    }
+
+    if (!ShowPluginSelector(chosen, sizeof(chosen)))
+        return 0;
+
+    sprintf(g_switchPath, "%s%s", g_pluginDir, chosen);
+
+    if (R_FAILED(OpenFile(&plugin, g_switchPath)))
+    {
+        *err = "Couldn't open the plugin file.";
+        return -1;
+    }
+
+    if (R_FAILED((res = IFile_GetSize(&plugin, &fileSize))))
+        *err = "Couldn't get file size";
+    else if (R_FAILED(Check_3gx_Magic(&plugin)))
+        *err = "Invalid or outdated plugin file.";
+    else if (R_FAILED(Read_3gx_Header(&plugin, &fileHeader)))
+        *err = "Couldn't read file";
+    else if (fileHeader.infos.compatibility == PLG_COMPAT_EMULATOR)
+        *err = "Plugin is only compatible with emulators";
+    else if (g_memRegionSizes[fileHeader.infos.memoryRegionSize] != g_memBlockSize)
+        *err = "This plugin needs a different memory size.\nStart the game with it instead.";
+    else if (!IsTitleTargeted(&plugin, &fileHeader, (u32)tid))
+        *err = "The plugin is not compatible with this game.";
+    else if (!CheckForDestructivePlugin(&plugin, &fileHeader, fileSize))
+        ret = 0;
+    else
+        ret = 1;
+
+    IFile_Close(&plugin);
+    return ret;
+}
+
+// 選んだ 3gx をプラグイン用メモリに読み込む。プラグイン用メモリはゲームから外してから呼ぶ。
+// 確認は PluginSwitch__SelectPlugin で済んでいる
+Result  PluginSwitch__LoadSelected(u64 tid)
+{
+    IFile               plugin;
+    _3gx_Header         fileHeader;
+    u64                 fileSize = 0;
+    Result              res;
+    PluginLoaderContext *ctx = &PluginLoaderCtx;
+    PluginHeader        *pluginHeader = &ctx->header;
+
+    memset(pluginHeader, 0, sizeof(PluginHeader));
+    pluginHeader->magic = HeaderMagic;
+
+    if (R_FAILED((res = OpenFile(&plugin, g_switchPath))))
+    {
+        ctx->error.message = "Couldn't open the plugin file.";
+        return res;
+    }
+
+    if (R_FAILED((res = IFile_GetSize(&plugin, &fileSize))))
+        ctx->error.message = "Couldn't get file size";
+    if (!res && R_FAILED((res = Check_3gx_Magic(&plugin))))
+        ctx->error.message = "Invalid plugin file";
+    if (!res && R_FAILED((res = Read_3gx_Header(&plugin, &fileHeader))))
+        ctx->error.message = "Couldn't read file";
+    if (!res)
+        res = LoadPluginImage(&plugin, fileSize, &fileHeader, tid);
+    if (!res)
+    {
+        ctx->pluginPath = g_switchPath;
+        pluginHeader->isDefaultPlugin = 0;
+    }
+
+    IFile_Close(&plugin);
+    return res;
 }

@@ -52,6 +52,7 @@ Menu rosalinaMenu = {
         { TR("画面フィルター...", "Screen filters..."), MENU, .menu = &screenFiltersMenu },
         { TR("チート...", "Cheats..."), METHOD, .method = &RosalinaMenu_Cheats },
         { "", METHOD, .method = PluginLoader__MenuCallback},
+        { TR("3gx を切り替える...", "Switch plugin..."), METHOD, .method = &PluginSwitch__MenuCallback, .visibility = &PluginSwitch__IsAvailable },
         { TR("New 3DS メニュー...", "New 3DS menu..."), MENU, .menu = &N3DSMenu, .visibility = &menuCheckN3ds },
         { TR("プロセス一覧", "Process list"), METHOD, .method = &RosalinaMenu_ProcessList },
         { TR("デバッガーの設定...", "Debugger options..."), MENU, .menu = &debuggerMenu },

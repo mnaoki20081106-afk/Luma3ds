@@ -35,6 +35,11 @@ u32         loadSwapFunc(void* startAddr, void* endAddr, void* args);
 u32		    loadExeFunc(void* startAddr, void* endAddr, void* args);
 
 bool     TryToLoadPlugin(Handle process, bool isHomebrew);
+
+// ゲーム中の 3gx の切り替え（plgswitch.c）
+bool    PluginSwitch__SaveTextSnapshot(Handle process, u64 tid);
+bool    PluginSwitch__IsAvailable(void);
+void    PluginSwitch__MenuCallback(void);
 void    PLG__NotifyEvent(PLG_Event event, bool signal);
 void     PLG__SetConfigMemoryStatus(u32 status);
 u32      PLG__GetConfigMemoryStatus(void);

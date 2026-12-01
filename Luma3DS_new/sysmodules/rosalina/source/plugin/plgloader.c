@@ -488,6 +488,12 @@ static bool     ThreadPredicate(u32 *kthread)
     return *tls == THREADVARS_MAGIC;
 }
 
+// ゲーム中の 3gx の切り替え（plgswitch.c）でも使う
+bool    PluginLoader__ThreadPredicate(u32 *kthread)
+{
+    return ThreadPredicate(kthread);
+}
+
 static void     __strex__(s32 *addr, s32 val)
 {
     do
