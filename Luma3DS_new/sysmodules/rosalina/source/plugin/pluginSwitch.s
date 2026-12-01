@@ -26,6 +26,20 @@ plgSwitchEntry:
     ldr     r0, [r0]
     str     r0, [sp, #(4 + 16 * 8 + 4 + 14 * 4)]
 
+    @ このスレッドの IPC の領域（TLS+0x80 から 0x180 バイト: コマンドバッファーと受け取り用の static buffer）を
+    @ 取っておく。ゲームは IPC の返事を待っている途中かもしれず、プラグインの起動の IPC で上書きされると、
+    @ 元の場所に戻ったゲームが壊れた返事を読んでしまう
+    mrc     p15, 0, r6, c13, c0, 3      @ TLS
+    add     r7, r6, #0x80
+    sub     sp, sp, #0x180
+    mov     r8, sp
+    mov     r9, #0x180
+1:
+    ldmia   r7!, {r0-r3}
+    stmia   r8!, {r0-r3}
+    subs    r9, r9, #16
+    bne     1b
+
     @ 起動時と同じくキャッシュを揃える（Luma の svcFlushEntireDataCache / svcInvalidateEntireInstructionCache）
     svc     0x92
     svc     0x94
@@ -39,6 +53,18 @@ plgSwitchEntry:
     ldr     r5, =0x07000100
     blx     r5
     mov     sp, r4
+
+    @ IPC の領域を元に戻す（sp は取っておいた領域の先頭）
+    mrc     p15, 0, r6, c13, c0, 3
+    add     r7, r6, #0x80
+    mov     r8, sp
+    mov     r9, #0x180
+2:
+    ldmia   r8!, {r0-r3}
+    stmia   r7!, {r0-r3}
+    subs    r9, r9, #16
+    bne     2b
+    add     sp, sp, #0x180
 
     @ 起動が終わった印（Rosalina が待つ）
     adr     r0, g_switchDone

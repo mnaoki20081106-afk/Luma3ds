@@ -60,7 +60,7 @@ extern u32  g_blockMenuOpen;
 
 #define MAX_THREADS         64
 #define SAFE_RETRIES        40          // ゲームのスレッドがプラグインの中にいたときのやり直し回数
-#define START_TIMEOUT_MS    3000        // 新しいプラグインの起動を待つ時間
+#define START_TIMEOUT_MS    20000       // 新しいプラグインの起動を待つ時間（CTRPF は SD を読むので時間がかかる）
 
 #define CPSR_THUMB          0x20
 #define CPSR_IT_MASK        0x0600FC00
@@ -1009,10 +1009,9 @@ static void     SwitchTask(void *arg)
     for (u32 ms = 0; ms < START_TIMEOUT_MS && *done == 0; ms += 10)
         svcSleepThread(10 * 1000 * 1000LL);
 
+    // 画面を出すとゲームが止まり、起動中のプラグインも止まってしまうので、起動しなくても何も出さない
     if (*done != 0)
         Flash();
-    else
-        ShowMessage("The plugin was loaded, but the game hasn't started it yet.\nIt will start when the game resumes.", 0);
 }
 
 // Rosalina メニューの「Switch plugin...」
