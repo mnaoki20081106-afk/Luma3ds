@@ -1026,10 +1026,51 @@ static void     SwitchTask(void *arg)
 }
 
 // Rosalina メニューの「Switch plugin...」
+// メニューを開いたまま、切り替えられない理由を出す
+static void     ShowUnavailableInMenu(void)
+{
+    PluginLoaderContext *ctx = &PluginLoaderCtx;
+    char    buf[64];
+    u32     posY;
+
+    Draw_Lock();
+    Draw_ClearFramebuffer();
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+
+    do
+    {
+        Draw_Lock();
+        Draw_DrawString(10, 10, COLOR_TITLE, g_title);
+        posY = Draw_DrawString(10, 30, COLOR_WHITE, "No plugin is running in this game right now.");
+        posY = Draw_DrawString(10, posY + 2 * SPACING_Y, COLOR_WHITE, "Details:");
+        sprintf(buf, "  plugin loader enabled : %s", ctx->isEnabled ? "yes" : "no");
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "  game with plugin      : %s", ctx->target != 0 ? "yes" : "no");
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "  plugin memory         : %s", ctx->memblock.isReady ? "yes" : "no");
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "  status                : %lu", PLG__GetConfigMemoryStatus());
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "  swapped / in HOME     : %s / %s", ctx->pluginIsSwapped ? "yes" : "no", ctx->pluginIsHome ? "yes" : "no");
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "  code saved at start   : %s", g_snapshotOk ? "yes" : "no");
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        Draw_DrawString(10, posY + 2 * SPACING_Y, COLOR_WHITE,
+            "Start the game with a plugin selected\nin the plugin selector, then try again.");
+        Draw_FlushFramebuffer();
+        Draw_Unlock();
+    }
+    while (!(waitInput() & KEY_B) && !menuShouldExit);
+}
+
 void    PluginSwitch__MenuCallback(void)
 {
     if (!PluginSwitch__IsAvailable())
+    {
+        ShowUnavailableInMenu();
         return;
+    }
 
     // メニューを閉じてから、前のプラグインを止めたり新しいものを選んだりする
     // （メニューを開いている間はゲームとプラグインのスレッドが止まっていて、プラグインが返事できない）

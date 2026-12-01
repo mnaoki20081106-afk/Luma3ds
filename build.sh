@@ -26,6 +26,9 @@ if [[ ! $NEW_TAG =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   exit 1
 fi
 export LUMA_NEW_TAG="$NEW_TAG" LUMA_NEW_VERSION="${NEW_TAG#v}"
+# メニューの上に出す版（ビルドしたコミット）
+FORK_BUILD_ID="$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo dev)"
+export FORK_BUILD_ID
 
 # 上流は libctru と Luma3DS のリリースを合わせているので、同じころの libctru を使う
 NEW_CTRU="${NEW_CTRU:-v2.7.1}"

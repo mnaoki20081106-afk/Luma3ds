@@ -33,7 +33,12 @@
 #include <3ds/types.h>
 
 // 改変版の版。更新アプリの版と GitHub のリリースのタグもこれに合わせる（build.bat がここから読む）
-#define FORK_PACKAGE_TAG   "v1.5"
+// FORK_BUILD_ID はビルドしたコミット（build.sh が渡す）。どの boot.firm が動いているかメニューの上に出る
+#ifdef FORK_BUILD_ID
+#define FORK_PACKAGE_TAG   FORK_BUILD_ID
+#else
+#define FORK_PACKAGE_TAG   "dev"
+#endif
 
 // menus/fork_menus.c
 extern bool g_safeMode;

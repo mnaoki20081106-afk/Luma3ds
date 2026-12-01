@@ -50,7 +50,7 @@ LUMA_NEW_VERSION ?= $(patsubst v%,%,$(strip $(shell cat "$(CURDIR)/../../../Luma
 
 CFLAGS := -Wall -Wextra $(WERROR) $(HARDERRORS) -MMD -MP -marm $(ASFLAGS) -mtp=soft -fno-builtin -std=c11 -O2 -ffast-math -mword-relocations \
 		-fomit-frame-pointer -ffunction-sections -fdata-sections $(INCLUDE) -I$(dir_include) -I$(dir_common)/rosalina/include -DARM11 -D_3DS \
-		-DLUMA_NEW_VERSION="\"$(LUMA_NEW_VERSION)\""
+		-DLUMA_NEW_VERSION="\"$(LUMA_NEW_VERSION)\"" $(if $(FORK_BUILD_ID),-DFORK_BUILD_ID="\"$(FORK_BUILD_ID)\"")
 LDFLAGS := -specs=3dsx.specs -g $(ARCH) -mtp=soft -Wl,--section-start,.text=0x14000000 -Wl,--gc-sections
 
 objects = $(patsubst $(dir_source)/%.s, $(dir_build)/%.o, \

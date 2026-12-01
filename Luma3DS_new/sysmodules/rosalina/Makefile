@@ -41,6 +41,9 @@ export LUMA_NEW_VERSION ?= $(patsubst v%,%,$(strip $(shell cat "$(CURDIR)/../../
 
 DEFINES :=	-D__3DS__ -DHBLDR_DEFAULT_3DSX_TID="0x$(HBLDR_DEFAULT_3DSX_TID)ULL" -DHBLDR_DEFAULT_3DSX_TITLE_NAME="\"$(HBLDR_DEFAULT_3DSX_TITLE_NAME)\"" \
 			-DLUMA_NEW_VERSION="\"$(LUMA_NEW_VERSION)\""
+ifneq ($(FORK_BUILD_ID),)
+DEFINES +=	-DFORK_BUILD_ID="\"$(FORK_BUILD_ID)\""
+endif
 
 FALSEPOSITIVES := -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread
 # --- 追加: -fpermissive の代わりの、的を絞った診断設定 -----------------------
