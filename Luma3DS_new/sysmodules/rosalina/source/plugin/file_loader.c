@@ -1071,7 +1071,13 @@ s32     PluginSwitch__SelectPlugin(u64 tid, const char **err)
     if (!ShowPluginSelector(chosen, sizeof(chosen)))
         return 0;
 
-    sprintf(g_switchPath, "%s%s", g_pluginDir, chosen);
+    if (strlen(g_pluginDir) + strlen(chosen) >= sizeof(g_switchPath))
+    {
+        *err = "The file name is too long.";
+        return -1;
+    }
+    strcpy(g_switchPath, g_pluginDir);
+    strcat(g_switchPath, chosen);
 
     if (R_FAILED(OpenFile(&plugin, g_switchPath)))
     {
