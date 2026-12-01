@@ -309,13 +309,10 @@ bool    PluginSwitch__SaveTextSnapshot(Handle process, u64 tid)
 
         if (R_FAILED((res = svcMapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, process, hdr.textAddr + off, n, 0))))
             break;
-        for (u32 pos = 0; R_SUCCEEDED(res) && pos < n; pos += IO_CHUNK)
-        {
-            memcpy(g_io, (const u8 *)MAP_VA + pos, IO_CHUNK);
-            res = IFile_Write(&f, &total, g_io, IO_CHUNK, 0);
-            if (R_SUCCEEDED(res) && total != IO_CHUNK)
-                res = -1;
-        }
+        // 付けたゲームのメモリから直接書く（Rosalina のメモリダンプと同じ）
+        res = IFile_Write(&f, &total, (const void *)MAP_VA, n, 0);
+        if (R_SUCCEEDED(res) && total != n)
+            res = -1;
         svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, n);
     }
 
@@ -407,14 +404,10 @@ static Result   RestoreText(IFile *f, Handle process, const SnapHeader *hdr)
 
         if (R_FAILED((res = svcMapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, process, hdr->textAddr + off, n, 0))))
             break;
-        for (u32 pos = 0; R_SUCCEEDED(res) && pos < n; pos += IO_CHUNK)
-        {
-            res = IFile_Read(f, &total, g_io, IO_CHUNK);
-            if (R_SUCCEEDED(res) && total != IO_CHUNK)
-                res = -1;
-            if (R_SUCCEEDED(res))
-                memcpy((u8 *)MAP_VA + pos, g_io, IO_CHUNK);
-        }
+        // 付けたゲームのメモリへ直接読む（控えはハッシュで確かめ済み）
+        res = IFile_Read(f, &total, (void *)MAP_VA, n);
+        if (R_SUCCEEDED(res) && total != n)
+            res = -1;
         svcFlushEntireDataCache();
         // 外すときにカーネルが命令キャッシュとデータキャッシュを揃える
         svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, n);
