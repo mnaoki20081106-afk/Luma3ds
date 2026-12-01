@@ -46,6 +46,8 @@ s32         PluginSwitch__SelectPlugin(u64 tid, const char **err);
 Result      PluginSwitch__LoadSelected(u64 tid);
 const char *PluginSwitch__GetSelectedPath(void);
 
+extern u32  g_pluginCodeSize;
+
 // plgloader.c
 bool        PluginLoader__ThreadPredicate(u32 *kthread);
 extern u32  g_blockMenuOpen;
@@ -97,6 +99,7 @@ typedef struct
 {
     u32     exeStart, exeEnd;
     u32     heapStart, heapEnd;
+    u32     codeStart, codeEnd;     // プラグインの .text
 }   PluginRange;
 
 static u8           g_io[IO_CHUNK] __attribute__((aligned(0x1000)));
@@ -554,35 +557,41 @@ static Result   ReadThreads(Handle process, Handle debug, const PluginRange *r)
     return 0;
 }
 
-// 入れ替えの前に見つかった、前のプラグインを指したまま残るもの
-typedef struct
+// プラグインの .text を指し、ARM なら 4 バイト境界、Thumb なら奇数のもの（関数ポインターになりうる値）
+static bool     IsCodePointer(const PluginRange *r, u32 v)
 {
-    bool    hard;           // ゲームのスレッドがプラグインのコードを実行中（入れ替えると必ず落ちる）
-    u32     hardThread, hardPc, hardLr;
-    u32     stack;          // ゲームのスレッドのスタックにある、プラグインのコードへの戻り先
-    u32     data;           // ゲームの .data / .bss にある、プラグインを指す値（関数ポインター、登録したコールバックなど）
-    u32     heap;           // ゲームのヒープにある、プラグインのコードを指す値（書き換えた vtable など）
-    u32     cro;            // 後から読み込まれたコード（CRO）にある、プラグインのコードを指す値（フック）
-    u32     firstAddr;      // 最初に見つけた場所と値（画面に出す）
-    u32     firstValue;
-    const char *firstKind;
-}   ScanReport;
-
-static void     Note(ScanReport *rep, u32 *counter, const char *kind, u32 addr, u32 value)
-{
-    if (*counter == 0 && rep->firstKind == NULL)
-    {
-        rep->firstKind = kind;
-        rep->firstAddr = addr;
-        rep->firstValue = value;
-    }
-    ++*counter;
+    if (v < r->codeStart || v >= r->codeEnd)
+        return false;
+    return (v & 1) || (v & 3) == 0;
 }
 
-static bool     InExe(const PluginRange *r, u32 a)
+// 本当の戻り先か: 直前の命令が関数呼び出し（BL / BLX）になっているか、前のプラグインのコードを読んで確かめる
+static bool     IsReturnAddress(Handle debug, const PluginRange *r, u32 v)
 {
-    // ヘッダー（0x100 バイト）を除いた、プラグインのコードとデータ
-    return a >= r->exeStart + sizeof(PluginHeader) && a < r->exeEnd;
+    if (!IsCodePointer(r, v))
+        return false;
+
+    if (v & 1)
+    {
+        // Thumb: 直前が BLX Rm（16 ビット）か、BL / BLX imm（32 ビット）
+        u16 hw[2];
+        u32 a = (v & ~1) - 4;
+        if (a < r->codeStart || R_FAILED(svcReadProcessMemory(hw, debug, a, sizeof(hw))))
+            return false;
+        if ((hw[1] & 0xFF87) == 0x4780)
+            return true;
+        return (hw[0] & 0xF800) == 0xF000 && (hw[1] & 0xC000) == 0xC000;
+    }
+    else
+    {
+        // ARM: 直前が BL、BLX imm、BLX Rm
+        u32 ins;
+        if (v - 4 < r->codeStart || R_FAILED(svcReadProcessMemory(&ins, debug, v - 4, sizeof(ins))))
+            return false;
+        return (ins & 0x0F000000) == 0x0B000000
+            || (ins & 0xFE000000) == 0xFA000000
+            || (ins & 0x0FFFFFF0) == 0x012FFF30;
+    }
 }
 
 // ゲームのスレッドを調べる: 実行中の場所、戻り先、スタック全体
@@ -622,7 +631,7 @@ static void     ScanThreads(Handle process, Handle debug, const PluginRange *r, 
             if (R_FAILED(svcReadProcessMemory(buf, debug, addr, n)))
                 break;
             for (u32 k = 0; k < n / 4; ++k)
-                if (InExe(r, buf[k]))
+                if (IsReturnAddress(debug, r, buf[k]))
                     Note(rep, &rep->stack, "stack", addr + k * 4, buf[k]);
             addr += n;
         }
@@ -674,18 +683,14 @@ static void     ScanMemory(Handle process, const PluginRange *r, ScanReport *rep
             {
                 u32 v = p[k], a = off + k * 4;
 
+                if (!IsCodePointer(r, v))
+                    continue;
                 if (isCro)
-                {
-                    if (InExe(r, v))
-                        Note(rep, &rep->cro, "CRO code", a, v);
-                }
+                    Note(rep, &rep->cro, "CRO code", a, v);
                 else if (a >= dataStart && a < dataEnd)
-                {
-                    if (InExe(r, v) || (v >= r->heapStart && v < r->heapEnd))
-                        Note(rep, &rep->data, ".data/.bss", a, v);
-                }
-                else if (InExe(r, v))
-                    Note(rep, &rep->heap, "heap", a, v);
+                    Note(rep, &rep->data, ".data/.bss", a, v);
+                else
+                    ++rep->heap;    // ヒープは偶然の一致が多いので、数えるだけ（警告の理由にしない）
             }
             svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, n);
         }
@@ -711,9 +716,9 @@ static bool     AskToForce(const ScanReport *rep)
         posY += SPACING_Y;
         sprintf(buf, "Return addresses on stacks: %lu", rep->stack);
         posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
-        sprintf(buf, "Pointers in .data/.bss:     %lu", rep->data);
+        sprintf(buf, "Code pointers in .data/.bss: %lu", rep->data);
         posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
-        sprintf(buf, "Pointers in heaps:          %lu", rep->heap);
+        sprintf(buf, "Code pointers in heaps:     %lu (info)", rep->heap);
         posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
         sprintf(buf, "Hooks in CRO code:          %lu", rep->cro);
         posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
@@ -723,7 +728,7 @@ static bool     AskToForce(const ScanReport *rep)
             posY = Draw_DrawString(10, posY + 2 * SPACING_Y, COLOR_YELLOW, buf);
         }
         Draw_DrawString(10, posY + 2 * SPACING_Y, COLOR_WHITE,
-            "Heap counts can include values that only look\nlike pointers.");
+            "Heap counts are not used to decide: they often\ninclude data that only looks like pointers.");
         Draw_DrawString(10, 205, COLOR_WHITE, "A: switch anyway");
         Draw_DrawString(10, 216, COLOR_WHITE, "B: cancel (keep the current plugin)");
         Draw_FlushFramebuffer();
@@ -856,6 +861,10 @@ static void     SwitchTask(void *arg)
         range.exeEnd = 0x07000000 + old->exeSize;
         range.heapStart = old->heapVA;
         range.heapEnd = old->heapVA + old->heapSize;
+        range.codeStart = 0x07000000 + sizeof(PluginHeader);
+        range.codeEnd = range.codeStart + g_pluginCodeSize;
+        if (g_pluginCodeSize == 0 || range.codeEnd > range.exeEnd)
+            range.codeEnd = range.exeEnd;
     }
 
     // 2. 前のプラグインには知らせず、止めもしない。
@@ -928,7 +937,7 @@ static void     SwitchTask(void *arg)
 
     // ゲームのメモリに前のプラグインを指すものが残っていないか。あれば続けるか聞く
     ScanMemory(process, &range, &rep);
-    if ((rep.stack || rep.data || rep.heap || rep.cro) && !AskToForce(&rep))
+    if ((rep.stack || rep.data || rep.cro) && !AskToForce(&rep))
     {
         Detach(debug);
         IFile_Close(&snap);

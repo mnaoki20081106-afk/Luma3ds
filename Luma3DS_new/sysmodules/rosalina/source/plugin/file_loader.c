@@ -22,6 +22,9 @@ static const char *g_defaultPath = "/luma/plugins/default.3gx";
 // pluginLoader.s
 void        gamePatchFunc(void);
 
+// 読み込んだプラグインの .text の大きさ（0x07000100 から。ゲーム中の切り替えの確認で使う）
+u32 g_pluginCodeSize;
+
 // 3gx ヘッダーの memoryRegionSize ごとのプラグイン用メモリの大きさ
 static const u32 g_memRegionSizes[] =
 {
@@ -867,6 +870,7 @@ static Result   LoadPluginImage(IFile *plugin, u64 fileSize, const _3gx_Header *
     pluginHeader->waitForReplyTimeout = 10000000000ULL;
     // Code size must be page aligned
     exeHdr = &header->executable;
+    g_pluginCodeSize = exeHdr->codeSize;
     pluginHeader->exeSize = (sizeof(PluginHeader) + exeHdr->codeSize + exeHdr->rodataSize + exeHdr->dataSize + exeHdr->bssSize + 0x1000) & ~0xFFF;
     pluginHeader->heapVA = 0x06000000;
     pluginHeader->heapSize = g_memBlockSize - pluginHeader->exeSize;
