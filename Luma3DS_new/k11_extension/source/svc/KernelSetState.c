@@ -173,9 +173,15 @@ Result KernelSetStateHook(u32 type, u32 varg1, u32 varg2, u32 varg3)
         }
         case 0x10004:
         {
+            // 付けていないウォッチポイントは触らない。モニターモードのデバッグが無効なまま
+            // CP14 のレジスターに触ると、未定義命令の例外でカーネルが落ちる（3gx の切り替えで外すとき）
             KRecursiveLock__Lock(&dbgParamsLock);
-            dbgParamWatchpointId = varg1;
-            executeFunctionOnCores(disableWatchpoint, 0xF, 0);
+            if (varg1 < 2 && (dbgWatchpointsArmed & (1u << varg1)))
+            {
+                dbgParamWatchpointId = varg1;
+                executeFunctionOnCores(disableWatchpoint, 0xF, 0);
+                dbgWatchpointsArmed &= ~(1u << varg1);
+            }
             KRecursiveLock__Unlock(&dbgParamsLock);
             break;
         }
@@ -187,6 +193,7 @@ Result KernelSetStateHook(u32 type, u32 varg1, u32 varg2, u32 varg3)
             dbgParamWCR = varg2;
             dbgParamContextId = varg3;
             executeFunctionOnCores(setWatchpointWithContextId, 0xF, 0);
+            dbgWatchpointsArmed |= 1u << 0;
             KRecursiveLock__Unlock(&dbgParamsLock);
             break;
         }
@@ -198,6 +205,7 @@ Result KernelSetStateHook(u32 type, u32 varg1, u32 varg2, u32 varg3)
             dbgParamWCR = varg2;
             dbgParamContextId = varg3;
             executeFunctionOnCores(setWatchpointWithContextId, 0xF, 0);
+            dbgWatchpointsArmed |= 1u << 1;
             KRecursiveLock__Unlock(&dbgParamsLock);
             break;
         }

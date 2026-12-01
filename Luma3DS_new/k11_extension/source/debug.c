@@ -30,6 +30,7 @@
 
 KRecursiveLock dbgParamsLock = { NULL };
 u32 dbgParamWatchpointId, dbgParamDVA, dbgParamWCR, dbgParamContextId;
+u32 dbgWatchpointsArmed = 0; // bit0 / bit1: ウォッチポイント 0 / 1 を付けている
 
 KSchedulableInterruptEvent *enableMonitorModeDebugging(KBaseInterruptEvent *this CTR_UNUSED, u32 interruptID CTR_UNUSED)
 {

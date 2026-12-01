@@ -33,6 +33,7 @@
 
 extern KRecursiveLock dbgParamsLock;
 extern u32 dbgParamWatchpointId, dbgParamDVA, dbgParamWCR, dbgParamContextId;
+extern u32 dbgWatchpointsArmed;
 
 KSchedulableInterruptEvent *enableMonitorModeDebugging(KBaseInterruptEvent *this, u32 interruptID);
 KSchedulableInterruptEvent *disableWatchpoint(KBaseInterruptEvent *this, u32 interruptID);
