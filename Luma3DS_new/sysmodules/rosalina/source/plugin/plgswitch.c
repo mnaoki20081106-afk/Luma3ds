@@ -744,6 +744,9 @@ static bool     AskToForce(const ScanReport *rep)
 // 消えたプラグインの例外ハンドラーへ飛んで落ちる
 static void     DisarmDebugHardware(void)
 {
+    // ウォッチポイントの設定（CP14）は、モニターモードのデバッグを有効にしていないと触れない
+    // （触ると未定義命令の例外でカーネルが落ちる）。Rosalina の GDB と同じく先に有効にする
+    svcKernelSetState(0x10003);
     // Luma のウォッチポイント 0 / 1（svcKernelSetState 0x10005 / 0x10006 で付けたもの。BRP4/5 も一緒に外れる）
     svcKernelSetState(0x10004, 0);
     svcKernelSetState(0x10004, 1);
