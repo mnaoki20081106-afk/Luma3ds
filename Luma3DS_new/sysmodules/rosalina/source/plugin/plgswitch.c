@@ -4,10 +4,12 @@
 //   1. セレクターで次の 3gx を選び、止める前にできる確認を済ませる（file_loader.c）
 //   2. 今のプラグインに PLG_ABOUT_TO_SWAP を送って返事を待ち、プラグインのスレッドを止める
 //      （旧 3DS の HOME メニューでの退避と同じ手順。プラグインはここで設定などを保存できる）
-//   3. デバッガーでゲームを止め、ゲームのスレッドがプラグインのコードの中にいないことを確かめる
-//      （いたら少し動かしてからやり直す）
-//   4. ゲームのコードを、起動時に残しておいたもの（/luma/plugins/.textsnap）で書き戻す。
-//      前のプラグインが入れたフックはここで全部消える
+//   3. デバッガーでゲームを止め、ゲームのスレッドがプラグインのコードの中にいないことと、
+//      スタック全体に戻り先が残っていないことを確かめる（あれば少し動かしてからやり直す）。
+//      さらにゲームのメモリ全体（.data/.bss、ヒープ、CRO）を調べ、前のプラグインを指す値が
+//      残っていれば警告を出して、続けるか聞く
+//   4. ゲームのコード（.text と .rodata）を、起動時に残しておいたもの（/luma/plugins/.textsnap）で
+//      書き戻す。前のプラグインが入れたフックや vtable の書き換えはここで全部消える
 //   5. 前のプラグインのスレッドの PC を svcExitThread に向け、止めていたのを解く（動けば終わる）
 //   6. プラグイン用メモリを外して新しい 3gx を読み込み、付け直す
 //   7. ゲームのメインスレッドの PC を plgSwitchEntry（pluginSwitch.s）に向けて再開する。
@@ -49,14 +51,13 @@ extern u32  g_blockMenuOpen;
 
 #define SNAP_PATH           "/luma/plugins/.textsnap"
 #define SNAP_MAGIC          0x50414E53  // "SNAP"
-#define SNAP_VERSION        1
+#define SNAP_VERSION        2           // 2: .text と、続いていれば .rodata も
 #define MAP_VA              0x00100000  // Rosalina 側でゲームのコードを一時的に置く場所（TryToLoadPlugin と同じ）
 #define MAP_CHUNK           0x100000    // 一度に付ける大きさ（ページ単位）
 #define IO_CHUNK            0x4000      // SD との読み書き 1 回の大きさ
 
 #define MAX_THREADS         64
 #define SAFE_RETRIES        40          // ゲームのスレッドがプラグインの中にいたときのやり直し回数
-#define STACK_SCAN_BYTES    0x100       // 戻り先が残っていないか見るスタックの範囲
 #define START_TIMEOUT_MS    3000        // 新しいプラグインの起動を待つ時間
 
 #define CPSR_THUMB          0x20
@@ -152,9 +153,11 @@ static u64      HashWords(u64 hash, const u32 *p, u32 size)
     return hash;
 }
 
+// 控えを取る範囲: .text と、その直後に続いていれば .rodata も（vtable の書き換えも戻すため）
 static Result   GetTextRange(Handle process, u32 *addr, u32 *size)
 {
     s64     out;
+    u32     roAddr, roSize;
     Result  res;
 
     if (R_FAILED((res = svcGetProcessInfo(&out, process, 0x10005))))
@@ -163,7 +166,20 @@ static Result   GetTextRange(Handle process, u32 *addr, u32 *size)
     if (R_FAILED((res = svcGetProcessInfo(&out, process, 0x10002))))
         return res;
     *size = (u32)out;
-    return (*size == 0 || (*addr & 0xFFF) || (*size & 0xFFF)) ? -1 : 0;
+    if (*size == 0 || (*addr & 0xFFF) || (*size & 0xFFF))
+        return -1;
+
+    if (R_SUCCEEDED(svcGetProcessInfo(&out, process, 0x10006)))
+    {
+        roAddr = (u32)out;
+        if (R_SUCCEEDED(svcGetProcessInfo(&out, process, 0x10003)))
+        {
+            roSize = (u32)out;
+            if (roAddr == *addr + *size && (roSize & 0xFFF) == 0)
+                *size += roSize;
+        }
+    }
+    return 0;
 }
 
 static Result   OpenSnap(IFile *f, u32 flags)
@@ -479,10 +495,42 @@ static Result   ReadThreads(Handle process, Handle debug, const PluginRange *r)
     return 0;
 }
 
-// ゲームのスレッドがプラグインのコードを実行中、またはそこへ戻る途中なら false
-static bool     IsSafeToReplace(Handle debug, const PluginRange *r)
+// 入れ替えの前に見つかった、前のプラグインを指したまま残るもの
+typedef struct
 {
-    static u32 stack[STACK_SCAN_BYTES / 4];
+    bool    hard;           // ゲームのスレッドがプラグインのコードを実行中（入れ替えると必ず落ちる）
+    u32     stack;          // ゲームのスレッドのスタックにある、プラグインのコードへの戻り先
+    u32     data;           // ゲームの .data / .bss にある、プラグインを指す値（関数ポインター、登録したコールバックなど）
+    u32     heap;           // ゲームのヒープにある、プラグインのコードを指す値（書き換えた vtable など）
+    u32     cro;            // 後から読み込まれたコード（CRO）にある、プラグインのコードを指す値（フック）
+    u32     firstAddr;      // 最初に見つけた場所と値（画面に出す）
+    u32     firstValue;
+    const char *firstKind;
+}   ScanReport;
+
+static void     Note(ScanReport *rep, u32 *counter, const char *kind, u32 addr, u32 value)
+{
+    if (*counter == 0 && rep->firstKind == NULL)
+    {
+        rep->firstKind = kind;
+        rep->firstAddr = addr;
+        rep->firstValue = value;
+    }
+    ++*counter;
+}
+
+static bool     InExe(const PluginRange *r, u32 a)
+{
+    // ヘッダー（0x100 バイト）を除いた、プラグインのコードとデータ
+    return a >= r->exeStart + sizeof(PluginHeader) && a < r->exeEnd;
+}
+
+// ゲームのスレッドを調べる: 実行中の場所、戻り先、スタック全体
+#define STACK_READ_CHUNK    0x200
+#define STACK_READ_MAX      0x8000      // スタックの深さの上限（その先は別のデータのことが多い）
+static void     ScanThreads(Handle process, Handle debug, const PluginRange *r, ScanReport *rep)
+{
+    static u32 buf[STACK_READ_CHUNK / 4];
 
     for (u32 i = 0; i < g_threadCount; ++i)
     {
@@ -490,16 +538,138 @@ static bool     IsSafeToReplace(Handle debug, const PluginRange *r)
 
         if (t->isPlugin)
             continue;
+
         if (InRange(r, t->regs.pc) || InRange(r, t->regs.lr))
-            return false;
-        if (R_SUCCEEDED(svcReadProcessMemory(stack, debug, t->regs.sp & ~3, sizeof(stack))))
+            rep->hard = true;
+
+        // スタックは SP から上（呼び出し元の側）へ、読めなくなるところまで。
+        // 0x200 バイトずつ区切りに合わせて読むので、ページをまたがない
+        u32 addr = t->regs.sp & ~3;
+        u32 limit = addr + STACK_READ_MAX;
+        MemInfo info;
+        PageInfo page;
+        if (R_SUCCEEDED(svcQueryProcessMemory(&info, &page, process, addr)) && info.base_addr + info.size < limit)
+            limit = info.base_addr + info.size;     // スタックのある領域の外は読まない
+        while (addr < limit)
         {
-            for (u32 k = 0; k < sizeof(stack) / 4; ++k)
-                if (stack[k] >= r->exeStart + sizeof(PluginHeader) && stack[k] < r->exeEnd)
-                    return false;
+            u32 n = STACK_READ_CHUNK - (addr & (STACK_READ_CHUNK - 1));
+
+            if (R_FAILED(svcReadProcessMemory(buf, debug, addr, n)))
+                break;
+            for (u32 k = 0; k < n / 4; ++k)
+                if (InExe(r, buf[k]))
+                    Note(rep, &rep->stack, "stack", addr + k * 4, buf[k]);
+            addr += n;
         }
     }
-    return true;
+}
+
+// ゲームのメモリ全体を調べる。前のプラグインのメモリと、書き戻した .text / .rodata は見ない
+static void     ScanMemory(Handle process, const PluginRange *r, ScanReport *rep)
+{
+    MemInfo     info;
+    PageInfo    page;
+    s64         out;
+    u32         dataStart = 0, dataEnd = 0;
+
+    if (R_SUCCEEDED(svcGetProcessInfo(&out, process, 0x10007)))
+    {
+        dataStart = (u32)out;
+        if (R_SUCCEEDED(svcGetProcessInfo(&out, process, 0x10004)))
+            dataEnd = dataStart + (u32)out;
+    }
+
+    for (u32 addr = 0x00100000; addr < 0x40000000; )
+    {
+        if (R_FAILED(svcQueryProcessMemory(&info, &page, process, addr)) || info.size == 0)
+            break;
+
+        u32 base = info.base_addr, end = info.base_addr + info.size;
+        addr = end;
+
+        if (!(info.perm & MEMPERM_READ))
+            continue;
+        if ((base < r->exeEnd && end > r->exeStart) || (base < r->heapEnd && end > r->heapStart))
+            continue;
+
+        bool isCro = info.state == MEMSTATE_ALIASCODE;
+        if (!isCro && info.state != MEMSTATE_PRIVATE && info.state != MEMSTATE_CONTINUOUS
+            && info.state != MEMSTATE_ALIASED && info.state != MEMSTATE_ALIAS && info.state != MEMSTATE_LOCKED)
+            continue;
+
+        for (u32 off = base; off < end; off += MAP_CHUNK)
+        {
+            u32 n = end - off > MAP_CHUNK ? MAP_CHUNK : end - off;
+
+            if (R_FAILED(svcMapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, process, off, n, 0)))
+                break;
+
+            const u32 *p = (const u32 *)MAP_VA;
+            for (u32 k = 0; k < n / 4; ++k)
+            {
+                u32 v = p[k], a = off + k * 4;
+
+                if (isCro)
+                {
+                    if (InExe(r, v))
+                        Note(rep, &rep->cro, "CRO code", a, v);
+                }
+                else if (a >= dataStart && a < dataEnd)
+                {
+                    if (InExe(r, v) || (v >= r->heapStart && v < r->heapEnd))
+                        Note(rep, &rep->data, ".data/.bss", a, v);
+                }
+                else if (InExe(r, v))
+                    Note(rep, &rep->heap, "heap", a, v);
+            }
+            svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MAP_VA, n);
+        }
+    }
+}
+
+// 見つかったものを出して、続けるか聞く。true なら続ける
+static bool     AskToForce(const ScanReport *rep)
+{
+    char    buf[160];
+    u32     keys;
+
+    if (!menuEnterWhenClosed())
+        return false;
+
+    do
+    {
+        Draw_Lock();
+        Draw_ClearFramebuffer();
+        Draw_DrawString(10, 10, COLOR_RED, "--- WARNING ---");
+        u32 posY = Draw_DrawString(10, 30, COLOR_WHITE,
+            "The game still points into the current plugin.\nSwitching now may crash the game.");
+        posY += SPACING_Y;
+        sprintf(buf, "Return addresses on stacks: %lu", rep->stack);
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "Pointers in .data/.bss:     %lu", rep->data);
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "Pointers in heaps:          %lu", rep->heap);
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        sprintf(buf, "Hooks in CRO code:          %lu", rep->cro);
+        posY = Draw_DrawString(10, posY + SPACING_Y, COLOR_WHITE, buf);
+        if (rep->firstKind != NULL)
+        {
+            sprintf(buf, "First: %s %08lX = %08lX", rep->firstKind, rep->firstAddr, rep->firstValue);
+            posY = Draw_DrawString(10, posY + 2 * SPACING_Y, COLOR_YELLOW, buf);
+        }
+        Draw_DrawString(10, posY + 2 * SPACING_Y, COLOR_WHITE,
+            "Heap counts can include values that only look\nlike pointers.");
+        Draw_DrawString(10, 205, COLOR_WHITE, "A: switch anyway");
+        Draw_DrawString(10, 216, COLOR_WHITE, "B: cancel (keep the current plugin)");
+        Draw_FlushFramebuffer();
+        Draw_Unlock();
+
+        keys = waitInput();
+    }
+    while (!(keys & (KEY_A | KEY_B)) && !menuShouldExit);
+
+    menuLeave();
+    return !menuShouldExit && (keys & KEY_A);
 }
 
 static Result   SetPcCpsr(Handle debug, const ThreadEntry *t, u32 pc, u32 cpsr)
@@ -547,7 +717,6 @@ static void     SwitchTask(void *arg)
     const char *err = NULL;
     u64         tid = 0;
     Result      res;
-    bool        safe = false;
 
     if (!PluginSwitch__IsAvailable())
     {
@@ -606,41 +775,59 @@ static void     SwitchTask(void *arg)
         return;
     }
 
-    for (u32 i = 0; i < SAFE_RETRIES; ++i)
+    // スレッドの位置とスタックは、動かすと変わる。見つからなくなるまでやり直す
+    ScanReport rep;
+    bool readOk = false;
+    for (u32 i = 0; ; ++i)
     {
-        if (R_SUCCEEDED(ReadThreads(process, debug, &range)) && IsSafeToReplace(debug, &range))
-        {
-            safe = true;
+        memset(&rep, 0, sizeof(rep));
+        readOk = R_SUCCEEDED(ReadThreads(process, debug, &range));
+        if (readOk)
+            ScanThreads(process, debug, &range, &rep);
+
+        // 最後に読んだあとは動かさない（このレジスターの値を後で書き戻すため）
+        if (!readOk || (!rep.hard && rep.stack == 0) || i + 1 >= SAFE_RETRIES)
             break;
-        }
+
         Resume(debug);
         svcSleepThread(25 * 1000 * 1000LL);
         if (R_FAILED(BreakAgain(debug)))
+        {
+            readOk = false;
             break;
+        }
     }
 
     // 新しいプラグインを起動させるスレッド（プラグインのものでない、ID の一番小さいスレッド）
     const ThreadEntry *mainThread = NULL;
-    if (safe)
+    for (u32 i = 0; readOk && i < g_threadCount; ++i)
     {
-        for (u32 i = 0; i < g_threadCount; ++i)
+        const ThreadEntry *t = &g_threads[i];
+        if (!t->isPlugin && (t->regs.cpsr & CPSR_IT_MASK) == 0
+            && (t->regs.cpsr & CPSR_MODE_MASK) == CPSR_MODE_USER)
         {
-            const ThreadEntry *t = &g_threads[i];
-            if (!t->isPlugin && (t->regs.cpsr & CPSR_IT_MASK) == 0
-                && (t->regs.cpsr & CPSR_MODE_MASK) == CPSR_MODE_USER)
-            {
-                mainThread = t;
-                break;
-            }
+            mainThread = t;
+            break;
         }
     }
 
-    if (!safe || mainThread == NULL)
+    // 実行中の場所が前のプラグインの中なら、入れ替えると必ず落ちるので続けない
+    if (!readOk || rep.hard || mainThread == NULL)
     {
         Detach(debug);
         IFile_Close(&snap);
         ResumeOldPlugin();
         ShowMessage("The game was busy inside the plugin.\nTry again in a different scene.", 0);
+        return;
+    }
+
+    // ゲームのメモリに前のプラグインを指すものが残っていないか。あれば続けるか聞く
+    ScanMemory(process, &range, &rep);
+    if ((rep.stack || rep.data || rep.heap || rep.cro) && !AskToForce(&rep))
+    {
+        Detach(debug);
+        IFile_Close(&snap);
+        ResumeOldPlugin();
         return;
     }
 
