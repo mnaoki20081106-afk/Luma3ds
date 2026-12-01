@@ -42,7 +42,7 @@ jobs:
         run: |
           git clone --depth 1 --recursive https://github.com/Kingcom/armips /tmp/armips
           cmake -S /tmp/armips -B /tmp/armips/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/armips/build -j"$(nproc)" --target armips
+          cmake --build /tmp/armips/build -j"$(nproc)"
           install -m 755 "$(find /tmp/armips/build -type f -name armips -perm -u+x | head -1)" /usr/local/bin/armips
           armips -version 2>&1 | head -1 || true
 
