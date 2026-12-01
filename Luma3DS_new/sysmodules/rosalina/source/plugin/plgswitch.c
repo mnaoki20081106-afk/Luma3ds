@@ -10,7 +10,9 @@
 //      残っていれば警告を出して、続けるか聞く
 //   4. ゲームのコード（.text と .rodata）を、起動時に残しておいたもの（/luma/plugins/.textsnap）で
 //      書き戻す。前のプラグインが入れたフックや vtable の書き換えはここで全部消える
-//   5. 前のプラグインのスレッドの PC を svcExitThread に向け、止めていたのを解く（動けば終わる）
+//   5. 前のプラグインが仕掛けたハードウェアのウォッチポイント・ブレークポイントを外し、ゲームの
+//      スレッドの例外ハンドラー（TLS）が前のプラグインを指していれば外す。
+//      前のプラグインのスレッドの PC を svcExitThread に向け、止めていたのを解く（動けば終わる）
 //   6. プラグイン用メモリを外して新しい 3gx を読み込み、付け直す
 //   7. ゲームのメインスレッドの PC を plgSwitchEntry（pluginSwitch.s）に向けて再開する。
 //      メインスレッドは起動時と同じく 0x07000100 を呼び、終わったら元の場所に戻る
@@ -78,9 +80,19 @@ typedef struct
 typedef struct
 {
     u32     id;
+    u32     tls;            // 0 = 分からない
     bool    isPlugin;
     CpuRegisters regs;
 }   ThreadEntry;
+
+typedef struct
+{
+    u32     id;
+    u32     tls;
+}   TlsEntry;
+
+#define THREADVARS_MAGIC    0x21545624  // !TV$（libctru / CTRPF のスレッド。plgloader.c の ThreadPredicate と同じ）
+#define TLS_EXC_HANDLER     0x40        // TLS の例外ハンドラー、例外用スタック、例外の情報（libctru の threadOnException）
 
 typedef struct
 {
@@ -95,6 +107,45 @@ static u64          g_snapshotTid;
 static ThreadEntry  g_threads[MAX_THREADS];
 static u32          g_threadCount;
 static u32          g_threadIds[MAX_THREADS];
+static TlsEntry     g_tls[MAX_THREADS];
+static u32          g_tlsCount;
+
+// デバッグイベントから、スレッドごとの TLS の場所を覚えておく
+static void     RecordEvent(const DebugEventInfo *info)
+{
+    if (info->type == DBGEVENT_ATTACH_THREAD)
+    {
+        for (u32 i = 0; i < g_tlsCount; ++i)
+            if (g_tls[i].id == info->thread_id)
+            {
+                g_tls[i].tls = info->attach_thread.thread_local_storage;
+                return;
+            }
+        if (g_tlsCount < MAX_THREADS)
+        {
+            g_tls[g_tlsCount].id = info->thread_id;
+            g_tls[g_tlsCount].tls = info->attach_thread.thread_local_storage;
+            ++g_tlsCount;
+        }
+    }
+    else if (info->type == DBGEVENT_EXIT_THREAD)
+    {
+        for (u32 i = 0; i < g_tlsCount; ++i)
+            if (g_tls[i].id == info->thread_id)
+            {
+                g_tls[i] = g_tls[--g_tlsCount];
+                return;
+            }
+    }
+}
+
+static u32      TlsOf(u32 id)
+{
+    for (u32 i = 0; i < g_tlsCount; ++i)
+        if (g_tls[i].id == id)
+            return g_tls[i].tls;
+    return 0;
+}
 
 static const char  *g_title = "Switch plugin";
 
@@ -382,7 +433,10 @@ static Result   WaitDebugEvent(Handle debug, DebugEventInfo *info)
 
     if (R_FAILED(res))
         return res;
-    return svcGetProcessDebugEvent(info, debug);
+    res = svcGetProcessDebugEvent(info, debug);
+    if (R_SUCCEEDED(res))
+        RecordEvent(info);
+    return res;
 }
 
 // 止める。res が成功なら、すべてのスレッドが止まっている
@@ -391,6 +445,8 @@ static Result   Attach(Handle process, Handle *debug)
     DebugEventInfo  info;
     u32             pid;
     Result          res;
+
+    g_tlsCount = 0;
 
     if (R_FAILED((res = svcGetProcessId(&pid, process))))
         return res;
@@ -414,9 +470,10 @@ static Result   Attach(Handle process, Handle *debug)
 // 溜まっているデバッグイベントを流して動かす（GDB_DetachFromProcess と同じ手順）
 static void     Resume(Handle debug)
 {
-    DebugEventInfo dummy;
+    DebugEventInfo info;
 
-    while (R_SUCCEEDED(svcGetProcessDebugEvent(&dummy, debug)));
+    while (R_SUCCEEDED(svcGetProcessDebugEvent(&info, debug)))
+        RecordEvent(&info);
     while (R_SUCCEEDED(svcContinueDebugEvent(debug, (DebugFlags)0)));
 }
 
@@ -456,7 +513,7 @@ static bool     InRange(const PluginRange *r, u32 a)
     return (a >= r->exeStart && a < r->exeEnd) || (a >= r->heapStart && a < r->heapEnd);
 }
 
-// スレッドの一覧とレジスターを取る。スタックがプラグイン用メモリにあるものをプラグインのスレッドとする
+// スレッドの一覧とレジスターを取る
 static Result   ReadThreads(Handle process, Handle debug, const PluginRange *r)
 {
     s32         count = 0;
@@ -475,9 +532,19 @@ static Result   ReadThreads(Handle process, Handle debug, const PluginRange *r)
             continue;   // 終わりかけのスレッドなど
 
         ThreadEntry *t = &g_threads[g_threadCount++];
+        u32 magic = 0;
+
         t->id = g_threadIds[i];
         t->regs = ctx.cpu_registers;
-        t->isPlugin = InRange(r, t->regs.sp);
+        t->tls = TlsOf(t->id);
+
+        // カーネルがプラグインのスレッドを止めるときと同じく、TLS の先頭の印で見分ける。
+        // ゲームのスレッドがプラグインの例外ハンドラーを実行中でも（SP はプラグインのメモリ）、
+        // ゲームのスレッドとして扱う。TLS が分からないときだけ SP で判断する
+        if (t->tls != 0 && R_SUCCEEDED(svcReadProcessMemory(&magic, debug, t->tls, sizeof(magic))))
+            t->isPlugin = magic == THREADVARS_MAGIC;
+        else
+            t->isPlugin = InRange(r, t->regs.sp);
     }
 
     // ID の小さい順（最初に作られたメインスレッドが先頭に来る）
@@ -672,6 +739,45 @@ static bool     AskToForce(const ScanReport *rep)
     return !menuShouldExit && (keys & KEY_A);
 }
 
+// 前のプラグインが仕掛けたハードウェアのウォッチポイント・ブレークポイントを外す。
+// これらはプロセスではなく CPU の設定なので、プラグインを入れ替えても残り、当たると
+// 消えたプラグインの例外ハンドラーへ飛んで落ちる
+static void     DisarmDebugHardware(void)
+{
+    // Luma のウォッチポイント 0 / 1（svcKernelSetState 0x10005 / 0x10006 で付けたもの。BRP4/5 も一緒に外れる）
+    svcKernelSetState(0x10004, 0);
+    svcKernelSetState(0x10004, 1);
+    // svcSetHardwareBreakPoint で付けたブレークポイント（BRP0〜3）とウォッチポイント
+    for (s32 i = 0; i < 4; ++i)
+        svcSetHardwareBreakPoint(i, 0, 0);
+    svcSetHardwareBreakPoint(0x100, 0, 0);
+    svcSetHardwareBreakPoint(0x101, 0, 0);
+}
+
+// ゲームのスレッドの例外ハンドラー（TLS）が前のプラグインを指していたら外す
+static u32      ClearExceptionHandlers(Handle debug, const PluginRange *r)
+{
+    u32 cleared = 0;
+
+    for (u32 i = 0; i < g_threadCount; ++i)
+    {
+        const ThreadEntry *t = &g_threads[i];
+        u32 exc[3];
+
+        if (t->isPlugin || t->tls == 0)
+            continue;
+        if (R_FAILED(svcReadProcessMemory(exc, debug, t->tls + TLS_EXC_HANDLER, sizeof(exc))))
+            continue;
+        if (InRange(r, exc[0]) || InRange(r, exc[1]) || InRange(r, exc[2]))
+        {
+            static const u32 zero[3] = { 0, 0, 0 };
+            if (R_SUCCEEDED(svcWriteProcessMemory(debug, zero, t->tls + TLS_EXC_HANDLER, sizeof(zero))))
+                ++cleared;
+        }
+    }
+    return cleared;
+}
+
 static Result   SetPcCpsr(Handle debug, const ThreadEntry *t, u32 pc, u32 cpsr)
 {
     ThreadContext ctx;
@@ -765,6 +871,9 @@ static void     SwitchTask(void *arg)
     PLG__NotifyEvent(PLG_ABOUT_TO_SWAP, false);
     PLG__WaitForReply();
     svcControlProcess(process, PROCESSOP_SCHEDULE_THREADS, 1, (u32)PluginLoader__ThreadPredicate);
+    // 止めたプラグインのウォッチポイントに当たると、ゲームのスレッドが止まったプラグインの
+    // 例外ハンドラーへ入って動けなくなるので、ここで外す（切り替えをやめても戻さない）
+    DisarmDebugHardware();
 
     // 3. ゲームを止めて、入れ替えてよい瞬間を待つ
     if (R_FAILED((res = Attach(process, &debug))))
@@ -817,7 +926,7 @@ static void     SwitchTask(void *arg)
         Detach(debug);
         IFile_Close(&snap);
         ResumeOldPlugin();
-        ShowMessage("The game was busy inside the plugin.\nTry again in a different scene.", 0);
+        ShowMessage("The game was busy inside the plugin.\nTry again in a different scene.\n(The plugin's hardware watchpoints were turned off.)", 0);
         return;
     }
 
@@ -834,6 +943,10 @@ static void     SwitchTask(void *arg)
     // 4. ゲームのコードを起動時のものに戻す（ここから先は前のプラグインに戻れない）
     res = RestoreText(&snap, process, &snapHdr);
     IFile_Close(&snap);
+
+    // 前のプラグインのウォッチポイント・ブレークポイントと、ゲームのスレッドに付けた例外ハンドラーを外す
+    DisarmDebugHardware();
+    ClearExceptionHandlers(debug, &range);
 
     // 5. 前のプラグインのスレッドを終わらせる
     for (u32 i = 0; i < g_threadCount; ++i)
