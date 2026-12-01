@@ -20,22 +20,13 @@ jobs:
       - name: Install firmtool
         run: pip3 install --break-system-packages git+https://github.com/TuxSH/firmtool.git
 
-      - name: Install makerom (Project_CTR release)
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build makerom (Project_CTR)
         run: |
-          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/3DSGuy/Project_CTR/releases \
-            | python3 -c 'import json,sys,re
-          for r in json.load(sys.stdin):
-              for a in r["assets"]:
-                  n=a["name"].lower()
-                  if n.startswith("makerom") and "ubuntu" in n and n.endswith(".zip"):
-                      print(a["browser_download_url"]); sys.exit()')
-          echo "makerom: $url"
-          test -n "$url"
-          curl -fsSL "$url" -o /tmp/makerom.zip
-          unzip -o /tmp/makerom.zip -d /tmp/makerom
-          install -m 755 "$(find /tmp/makerom -type f -name makerom | head -1)" /usr/local/bin/makerom
+          git clone --depth 1 https://github.com/3DSGuy/Project_CTR /tmp/ctr
+          cd /tmp/ctr/makerom
+          make deps -j"$(nproc)"
+          make -j"$(nproc)"
+          install -m 755 "$(find /tmp/ctr/makerom -type f -name makerom -perm -u+x | head -1)" /usr/local/bin/makerom
           makerom 2>&1 | head -2 || true
 
       - name: Build armips
