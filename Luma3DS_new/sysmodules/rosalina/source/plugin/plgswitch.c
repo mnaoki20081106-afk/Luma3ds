@@ -2,8 +2,8 @@
 //
 // 流れ（Rosalina メニューの「Switch plugin...」から。メニューを閉じたあとにタスクとして動く）
 //   1. セレクターで次の 3gx を選び、止める前にできる確認を済ませる（file_loader.c）
-//   2. 今のプラグインに PLG_ABOUT_TO_SWAP を送って返事を待ち、プラグインのスレッドを止める
-//      （旧 3DS の HOME メニューでの退避と同じ手順。プラグインはここで設定などを保存できる）
+//   2. 今のプラグインには知らせず、止めもしない（止めると、プラグインを待つフックの中で
+//      ゲームのスレッドが動けなくなる）
 //   3. デバッガーでゲームを止め、ゲームのスレッドがプラグインのコードの中にいないことと、
 //      スタック全体に戻り先が残っていないことを確かめる（あれば少し動かしてからやり直す）。
 //      さらにゲームのメモリ全体（.data/.bss、ヒープ、CRO）を調べ、前のプラグインを指す値が
@@ -48,7 +48,6 @@ const char *PluginSwitch__GetSelectedPath(void);
 
 // plgloader.c
 bool        PluginLoader__ThreadPredicate(u32 *kthread);
-void        PLG__WaitForReply(void);
 extern u32  g_blockMenuOpen;
 
 #define SNAP_PATH           "/luma/plugins/.textsnap"
@@ -559,6 +558,7 @@ static Result   ReadThreads(Handle process, Handle debug, const PluginRange *r)
 typedef struct
 {
     bool    hard;           // ゲームのスレッドがプラグインのコードを実行中（入れ替えると必ず落ちる）
+    u32     hardThread, hardPc, hardLr;
     u32     stack;          // ゲームのスレッドのスタックにある、プラグインのコードへの戻り先
     u32     data;           // ゲームの .data / .bss にある、プラグインを指す値（関数ポインター、登録したコールバックなど）
     u32     heap;           // ゲームのヒープにある、プラグインのコードを指す値（書き換えた vtable など）
@@ -600,7 +600,12 @@ static void     ScanThreads(Handle process, Handle debug, const PluginRange *r, 
             continue;
 
         if (InRange(r, t->regs.pc) || InRange(r, t->regs.lr))
+        {
             rep->hard = true;
+            rep->hardThread = t->id;
+            rep->hardPc = t->regs.pc;
+            rep->hardLr = t->regs.lr;
+        }
 
         // スタックは SP から上（呼び出し元の側）へ、読めなくなるところまで。
         // 0x200 バイトずつ区切りに合わせて読むので、ページをまたがない
@@ -791,13 +796,9 @@ bool    PluginSwitch__IsAvailable(void)
            && PLG__GetConfigMemoryStatus() == PLG_CFG_RUNNING;
 }
 
-// 止めていた前のプラグインを、何もしなかったことにして動かす（切り替えをやめるとき）
+// 切り替えをやめるとき。前のプラグインには何もしていないので、そのまま動き続ける
 static void     ResumeOldPlugin(void)
 {
-    PluginLoaderContext *ctx = &PluginLoaderCtx;
-
-    svcControlProcess(ctx->target, PROCESSOP_SCHEDULE_THREADS, 0, (u32)PluginLoader__ThreadPredicate);
-    PLG__NotifyEvent(PLG_OK, true);
 }
 
 static void     SwitchTask(void *arg)
@@ -857,13 +858,10 @@ static void     SwitchTask(void *arg)
         range.heapEnd = old->heapVA + old->heapSize;
     }
 
-    // 2. 前のプラグインに知らせて止める
-    PLG__NotifyEvent(PLG_ABOUT_TO_SWAP, false);
-    PLG__WaitForReply();
-    svcControlProcess(process, PROCESSOP_SCHEDULE_THREADS, 1, (u32)PluginLoader__ThreadPredicate);
-    // 止めたプラグインのウォッチポイントに当たると、ゲームのスレッドが止まったプラグインの
-    // 例外ハンドラーへ入って動けなくなるので、ここで外す（切り替えをやめても戻さない）
-    DisarmDebugHardware();
+    // 2. 前のプラグインには知らせず、止めもしない。
+    //    止めると、プラグインを待つフック（ゲームのスレッドで動く）がプラグインのコードの中で
+    //    動けなくなり、入れ替えてよい瞬間が来なくなる。デバッガーで止めればすべてのスレッドが
+    //    同時に止まり、やり直すときは全部が普通に動くので、フックは途中で終わる
 
     // 3. ゲームを止めて、入れ替えてよい瞬間を待つ
     if (R_FAILED((res = Attach(process, &debug))))
@@ -913,10 +911,18 @@ static void     SwitchTask(void *arg)
     // 実行中の場所が前のプラグインの中なら、入れ替えると必ず落ちるので続けない
     if (!readOk || rep.hard || mainThread == NULL)
     {
+        static char busyMsg[200];
+        if (!readOk)
+            sprintf(busyMsg, "Couldn't read the game's threads.\nTry again.");
+        else if (mainThread == NULL)
+            sprintf(busyMsg, "No game thread can start the plugin.\nTry again in a different scene.");
+        else
+            sprintf(busyMsg, "The game was busy inside the plugin.\nTry again in a different scene.\n\nthread %lu  PC %08lX  LR %08lX",
+                    rep.hardThread, rep.hardPc, rep.hardLr);
         Detach(debug);
         IFile_Close(&snap);
         ResumeOldPlugin();
-        ShowMessage("The game was busy inside the plugin.\nTry again in a different scene.\n(The plugin's hardware watchpoints were turned off.)", 0);
+        ShowMessage(busyMsg, 0);
         return;
     }
 
